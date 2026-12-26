@@ -39,18 +39,16 @@ on:
         type: boolean
         default: true      
         
-      enable_net_opts:
-        description: "Inject Network Optimizations (BBR, CAKE, FastOpen, ECN)"
-        required: false
-        type: boolean
-        default: false
-
       enable_nomount:
-        description: "Inject nomount VFS module"
+        description: "Inject NoMount VFS module (Stable for Release, Canary for Latest CI)"
         required: false
-        type: boolean
-        default: false
-        
+        type: choice
+        default: "No"
+        options:
+          - "No"
+          - "Stable"
+          - "Canary"
+
       ota_url:
         description: "Full OTA ZIP URL (blank produces AK3 zip)"
         required: false
@@ -73,8 +71,14 @@ on:
         required: false
         type: string
         default: ''
+        
+      enable_net_opts:
+        description: "Inject Network Optimizations (BBR, CAKE, FastOpen, ECN)"
+        required: false
+        type: boolean
+        default: false
+        
 env:
-  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
   MANIFEST_URL: https://android.googlesource.com/kernel/manifest
   OTA_URL: ${{ inputs.ota_url }}
 
@@ -83,7 +87,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repo
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Evaluate OTA URL for payload.bin compatibility
         run: |
@@ -122,9 +126,6 @@ jobs:
 
           echo "=== Verified Memory Configuration ==="
           free -h
-
-      - name: Checkout Repository
-        uses: actions/checkout@v4
 
       - name: Resolve Manifest Branch from Database
         id: resolve_manifest
@@ -236,7 +237,7 @@ jobs:
             echo ">>> Routing ${{ inputs.root_manager }} to Automated Dynamic Transplant..."
             echo "USE_DYNAMIC_TRANSPLANT=true" >> $GITHUB_ENV
             if [ "${{ inputs.root_manager }}" == "SukiSU-Nova" ]; then
-              echo "KSU_VARIANT_REPO_URL=https://git.zako.shirkneko.top:20004/shirkneko/SukiSU.git" >> $GITHUB_ENV
+              echo "KSU_VARIANT_REPO_URL=https://git.nya.shirkneko.top:20003/shirkneko/SukiSU.git" >> $GITHUB_ENV
             else
               echo "KSU_VARIANT_REPO_URL=https://github.com/$U_REPO.git" >> $GITHUB_ENV
             fi
@@ -340,14 +341,16 @@ jobs:
         run: |
           # Resolving upstream hash for ${{ inputs.root_manager }}
           if [ "${ROOT_MANAGER}" = "SukiSU-Nova" ]; then
-              echo ">>> SukiSU-Nova: Resolving bleeding-edge main commit from Forgejo (GitHub fallback if fails)..."
-              SHA=$(curl -sL --connect-timeout 10 --max-time 20 \
-                "https://git.zako.shirkneko.top:20004/api/v1/repos/shirkneko/SukiSU/releases/tags/manager-ci" 2>/dev/null \
+              echo ">>> SukiSU-Nova: Resolving bleeding-edge main commit from Forgejo (fork fallback if fails)..."
+              SHA=$(curl -4 --http1.1 -sL --connect-timeout 10 --max-time 20 \
+                "https://git.nya.shirkneko.top:20003/api/v1/repos/shirkneko/SukiSU/releases/tags/manager-ci" 2>/dev/null \
                 | jq -r '.target_commitish // empty' 2>/dev/null || true)
               SOURCE="Forgejo manager-ci release"
 
               if ! [[ "$SHA" =~ ^[0-9a-f]{7,40}$ ]]; then
-                  SHA=$(git ls-remote "https://git.zako.shirkneko.top:20004/shirkneko/SukiSU.git" "refs/heads/$TARGET_BRANCH" 2>/dev/null | awk '{print $1}' || true)
+                  SHA=$(timeout 30 git -c http.version=HTTP/1.1 ls-remote \
+                    "https://git.nya.shirkneko.top:20003/shirkneko/SukiSU.git" "refs/heads/$TARGET_BRANCH" 2>/dev/null \
+                    | awk '{print $1}' || true)
                   SOURCE="Forgejo git ls-remote"
               fi
 
@@ -356,14 +359,14 @@ jobs:
                   echo "UPSTREAM_HASH=$SHA" >> "$GITHUB_ENV"
                   echo "UPSTREAM_RUN_ID=forgejo-manager-ci" >> "$GITHUB_ENV"
               else
-                  echo "[-] Warning: Forgejo unreachable. Falling back to GitHub git ls-remote..."
-                  SHA=$(git ls-remote "https://github.com/$UPSTREAM_REPO.git" "refs/heads/$TARGET_BRANCH" 2>/dev/null | awk '{print $1}' || true)
+                  echo "[-] Warning: Forgejo unreachable. Falling back to shoey63/SukiSU-Nova..."
+                  SHA=$(git ls-remote "https://github.com/shoey63/SukiSU-Nova.git" "refs/heads/$TARGET_BRANCH" 2>/dev/null | awk '{print $1}' || true)
                   if [[ "$SHA" =~ ^[0-9a-f]{7,40}$ ]]; then
-                      echo ">>> SUCCESS! Resolved GitHub main SHA via fallback: ${SHA:0:7}"
+                      echo ">>> SUCCESS! Resolved fork main SHA via fallback: ${SHA:0:7}"
                       echo "UPSTREAM_HASH=$SHA" >> "$GITHUB_ENV"
-                      echo "UPSTREAM_RUN_ID=github-release-fallback" >> "$GITHUB_ENV"
+                      echo "UPSTREAM_RUN_ID=fork-fallback" >> "$GITHUB_ENV"
                   else
-                      echo "[-] FATAL: Failed to resolve SukiSU-Nova Upstream Hash from both Forgejo and GitHub."
+                      echo "[-] FATAL: Failed to resolve SukiSU-Nova Upstream Hash from both Forgejo and shoey63/SukiSU-Nova."
                       exit 1
                   fi
               fi
@@ -395,7 +398,37 @@ jobs:
                  exit 1
               fi
           fi
+          
+      - name: Restore SukiSU-Nova APK Cache
+        if: inputs.root_manager == 'SukiSU-Nova' && inputs.enable_ksu_susfs == true
+        id: sukisu_apk_cache
+        uses: actions/cache/restore@v5
+        with:
+          path: manager_apk
+          key: sukisu-nova-apk-${{ env.UPSTREAM_HASH || format('stable-{0}', github.run_id) }}
+          restore-keys: |
+            sukisu-nova-apk-
 
+      - name: Stage & Mirror SukiSU-Nova Manager APK
+        if: inputs.root_manager == 'SukiSU-Nova' && inputs.enable_ksu_susfs == true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SUKISU_MIRROR_TOKEN: ${{ secrets.SUKISU_MIRROR_TOKEN }}
+          SUKISU_PRESTAGE: "true"
+          SUKISU_CACHE_HIT: ${{ steps.sukisu_apk_cache.outputs.cache-hit }}
+          UPSTREAM_HASH: ${{ env.UPSTREAM_HASH }}
+        run: |
+          chmod +x scripts/fetch_manager.sh
+          ./scripts/fetch_manager.sh "SukiSU-Nova" "$GH_TOKEN" "$UPSTREAM_HASH"
+
+      - name: Save SukiSU-Nova APK Cache
+        if: inputs.root_manager == 'SukiSU-Nova' && inputs.enable_ksu_susfs == true && env.SUKISU_CACHE_SAVE == 'true'
+        uses: actions/cache/save@v5
+        continue-on-error: true
+        with:
+          path: manager_apk
+          key: sukisu-nova-apk-${{ env.UPSTREAM_HASH || format('v{0}', env.SUKISU_APK_VER) }}
+          
       - name: Integrate Root Manager (${{ inputs.root_manager }})
         if: inputs.root_manager != 'Stock' && inputs.enable_ksu_susfs == true
         env:
@@ -421,32 +454,70 @@ jobs:
         run: |
           bash ./scripts/fix_susfs_rejections.sh
 
-      - name: Configure Kconfigs and Fragments
+      - name: Configure Kconfigs
         env:
-          ENABLE_NOMOUNT: ${{ inputs.enable_nomount }}
+          ENABLE_NOMOUNT: ${{ inputs.enable_nomount != 'No' }}
           ENABLE_NET_OPTS: ${{ inputs.enable_net_opts }}
         run: |
           chmod +x scripts/configure_kconfigs.sh
           ./scripts/configure_kconfigs.sh
 
       - name: Inject User Source Files
-        if: inputs.enable_nomount == true || inputs.enable_net_opts == true
+        if: inputs.enable_nomount != 'No' || inputs.enable_net_opts == true
         env:
-          ENABLE_NOMOUNT: ${{ inputs.enable_nomount }}
+          NOMOUNT_MODE: ${{ inputs.enable_nomount }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          if [ "$ENABLE_NOMOUNT" = "true" ]; then
-            echo ">>> Fetching latest nomount source from master branch..."
+          if [ "$NOMOUNT_MODE" != "No" ]; then
             NOMOUNT_DIR="$(pwd)/tools/user_source/fs/nomount"
-            
-            # Fetch directly from the master branch
-            curl -sSL "https://raw.githubusercontent.com/maxsteeel/nomount/master/kernel/src/nomount.c" -o "$NOMOUNT_DIR/nomount.c"
-            curl -sSL "https://raw.githubusercontent.com/maxsteeel/nomount/master/kernel/src/nomount.h" -o "$NOMOUNT_DIR/nomount.h"
+            mkdir -p "$NOMOUNT_DIR"
+
+            if [ "$NOMOUNT_MODE" = "Canary" ]; then
+              echo ">>> Resolving latest passing NoMount dev workflow run..."
+              RUN_JSON=$(curl -fsSL -H "Authorization: Bearer $GH_TOKEN" \
+                "https://api.github.com/repos/maxsteeel/nomount/actions/workflows/build.yml/runs?branch=dev&status=success&per_page=1")
+
+              CANARY_RUN_ID=$(echo "$RUN_JSON" | jq -r '.workflow_runs[0].id // empty')
+              NOMOUNT_REF=$(echo "$RUN_JSON" | jq -r '.workflow_runs[0].head_sha // empty')
+
+              if [ -z "$CANARY_RUN_ID" ] || [ -z "$NOMOUNT_REF" ]; then
+                echo "[-] Failed to resolve a passing NoMount dev run."
+                exit 1
+              fi
+
+              echo "NOMOUNT_CANARY_RUN_ID=$CANARY_RUN_ID" >> "$GITHUB_ENV"
+              echo ">>> Fetching Canary nomount source at commit ${NOMOUNT_REF:0:7} (Run ID: $CANARY_RUN_ID)..."
+            else
+              NOMOUNT_REF="master"
+              echo ">>> Fetching Stable nomount source from master branch..."
+            fi
+
+            TMP_NM=$(mktemp -d)
+            if curl -fsSL "https://github.com/maxsteeel/nomount/archive/${NOMOUNT_REF}.tar.gz" \
+              | tar -xz --strip-components=3 -C "$TMP_NM" --wildcards '*/kernel/src/*' \
+              && [ -f "$TMP_NM/Makefile" ]; then
+              rm -rf "$NOMOUNT_DIR"
+              mv "$TMP_NM" "$NOMOUNT_DIR"
+              echo "  -> Updated fs/nomount from upstream (${NOMOUNT_REF:0:12})."
+            else
+              rm -rf "$TMP_NM"
+              if [ "$NOMOUNT_MODE" = "Canary" ]; then
+                echo "[-] Failed to fetch Canary NoMount source; aborting to avoid Stable/Canary mismatch."
+                exit 1
+              fi
+              echo "[!] Warning: Upstream fetch failed — falling back to bundled tools/user_source/fs/nomount."
+            fi
+
+            # Guard built-in GKI (-Werror) against LKM-only (#ifdef MODULE) unused statics
+            if [ -f "$NOMOUNT_DIR/Makefile" ] && ! grep -q -- '-Wno-unused-variable' "$NOMOUNT_DIR/Makefile"; then
+              echo 'ccflags-y += -Wno-unused-variable -Wno-unused-function' >> "$NOMOUNT_DIR/Makefile"
+              echo "  -> Appended -Wno-unused-variable/-Wno-unused-function guard to fs/nomount/Makefile."
+            fi
           fi
 
           echo ">>> Injecting user source files into common tree..."
           shopt -s dotglob nullglob
-          
-          # Only attempt to copy if there are actually files in the directory
+
           SRC_FILES=($(pwd)/tools/user_source/*)
           if [ ${#SRC_FILES[@]} -gt 0 ]; then
             cp -r "$(pwd)/tools/user_source/"* kernel_workspace/common/
@@ -454,7 +525,7 @@ jobs:
           else
             echo "  -> No files found in tools/user_source/ to inject."
           fi
-          
+
           echo ">>> Source injection phase complete."
         shell: bash
 
@@ -501,7 +572,7 @@ jobs:
 
       - name: Build common kernel Image
         env:
-          ENABLE_NOMOUNT: ${{ inputs.enable_nomount }}
+          ENABLE_NOMOUNT: ${{ inputs.enable_nomount != 'No' }}
           ENABLE_NET_OPTS: ${{ inputs.enable_net_opts }}
           ROOT_MANAGER: ${{ inputs.root_manager }}
         run: |
@@ -512,57 +583,20 @@ jobs:
   
       - name: Inject KernelPatch (KPM) Engine
         if: inputs.root_manager == 'SukiSU-Nova' && inputs.enable_ksu_susfs == true
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          # Extract kpimg from Codeberg manager-ci APK (GitHub fallback) and build kptools
-          UA="Custom-GKI-CI/1.0"
-          CODEBERG_API_URL="https://codeberg.org/api/v1/repos/zako_nya/SukiSU/releases/tags/manager-ci"
-
-          echo ">>> Fetching SukiSU-Nova APK to extract kpimg (Codeberg primary, GitHub fallback)..."
-          APK_URL=$(curl -sSL -A "$UA" -H "Accept: application/json" --retry 3 --connect-timeout 10 --max-time 25 "$CODEBERG_API_URL" 2>/dev/null \
-            | jq -r '[.assets[]? | select(.name | test("\\.apk$")) | select(.name | test("(?i)(debug|armeabi-v7a|x86_64|riscv64)") | not)] | (map(select(.name | test("arm64-v8a"))) + .) | .[0].browser_download_url // empty' 2>/dev/null || true)
-
-          KPIMG_OK="false"
-          if [ -n "$APK_URL" ]; then
-              echo "  -> Trying Codeberg APK: $APK_URL"
-              if curl -sSL -A "$UA" --retry 3 --connect-timeout 10 --max-time 120 -o manager.apk "$APK_URL" \
-                 && [ -s manager.apk ] \
-                 && unzip -jo manager.apk "assets/kpm/kpimg"; then
-                  KPIMG_OK="true"
-                  echo "  -> Extracted kpimg from Codeberg APK."
-              else
-                  echo "  [!] Codeberg APK download or kpimg extraction failed; falling back to GitHub..."
-                  rm -f manager.apk kpimg
-              fi
+          STAGED_APK=$(find manager_apk -maxdepth 1 -type f -name '*.apk' | head -n 1 || true)
+          if [ -z "$STAGED_APK" ] || [ ! -s "$STAGED_APK" ]; then
+              echo "[-] FATAL: Pre-staged SukiSU-Nova APK not found in manager_apk/."
+              exit 1
           fi
-
-          if [ "$KPIMG_OK" != "true" ]; then
-              SUKI_API="https://api.github.com/repos/SukiSU-Nova/SukiSU-Nova/releases/latest"
-              APK_URL=$(curl -s -H "Authorization: token $GH_TOKEN" "$SUKI_API" \
-                | jq -r '.assets[]? | select(.name | endswith(".apk")) | .browser_download_url' | head -n 1 || true)
-
-              if [ -z "$APK_URL" ] || [ "$APK_URL" = "null" ]; then
-                  echo "  [!] GitHub API failed; falling back to HTML scraping..."
-                  APK_URL=$(curl -s "https://github.com/SukiSU-Nova/SukiSU-Nova/releases/latest" \
-                    | grep -oE 'href="/SukiSU-Nova/SukiSU-Nova/releases/download/[^/]+/[^"]+\.apk"' | head -n 1 | sed 's/^href="//;s/"$//' || true)
-                  [ -n "$APK_URL" ] && APK_URL="https://github.com$APK_URL"
-              fi
-
-              if [ -z "$APK_URL" ] || [ "$APK_URL" = "null" ]; then
-                  echo "[-] FATAL: Could not resolve SukiSU-Nova APK download URL from Codeberg or GitHub."
-                  exit 1
-              fi
-
-              echo "  -> Downloading fallback GitHub APK: $APK_URL"
-              curl -sSL --retry 3 --connect-timeout 10 --max-time 120 -o manager.apk "$APK_URL"
-              unzip -jo manager.apk "assets/kpm/kpimg" || { echo "[-] FATAL: Failed to extract kpimg from APK"; exit 1; }
-          fi
+          echo ">>> Extracting kpimg from pre-staged APK: $(basename "$STAGED_APK")"
+          unzip -jo "$STAGED_APK" "assets/kpm/kpimg" || { echo "[-] FATAL: Failed to extract kpimg from $STAGED_APK"; exit 1; }
 
           echo "::group::Compiling kptools from source (Forgejo primary, GitHub fallback)"
           rm -rf kp_src
-          if ! git clone --depth 1 https://git.zako.shirkneko.top:20004/shirkneko/SukiSU_KernelPatch_patch.git kp_src; then
-              echo "  [!] Forgejo clone failed; falling back to GitHub mirror..."
+          if ! timeout 45 git -c http.version=HTTP/1.1 clone --depth 1 \
+              https://git.nya.shirkneko.top:20003/shirkneko/SukiSU_KernelPatch_patch.git kp_src; then
+              echo "  [!] Forgejo clone failed/timed out; falling back to GitHub mirror..."
               rm -rf kp_src
               git clone --depth 1 https://github.com/SukiSU-Nova/SukiSU_KernelPatch_patch.git kp_src
           fi
@@ -664,53 +698,79 @@ jobs:
           ./scripts/fetch_manager.sh "$VARIANT" "$GH_TOKEN" "$UPSTREAM_HASH"
 
       - name: Upload final artifact (Kernel)
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: ${{ env.ARTIFACT_NAME }}
           path: out/final/
           if-no-files-found: error
           
       - name: Fetch NoMount KernelSU Module
-        if: inputs.enable_nomount == true
+        if: inputs.enable_nomount != 'No'
         env:
+          NOMOUNT_MODE: ${{ inputs.enable_nomount }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          echo ">>> Fetching latest stable NoMount release module..."
           mkdir -p nomount_extracted
-          
-          # 1. Query GitHub API for the latest release
-          RELEASE_JSON=$(curl -s -H "Authorization: token $GH_TOKEN" \
-            "https://api.github.com/repos/maxsteeel/nomount/releases/latest")
-          
-          # 2. Extract the browser_download_url for the zip asset
-          DOWNLOAD_URL=$(echo "$RELEASE_JSON" | jq -r '.assets[] | select(.name | endswith(".zip")) | .browser_download_url' | head -n 1)
-          
-          if [ -n "$DOWNLOAD_URL" ] && [ "$DOWNLOAD_URL" != "null" ]; then
-            echo "  -> Found latest release artifact. Downloading from: $DOWNLOAD_URL"
-            curl -sL -o temp_module.zip "$DOWNLOAD_URL"
-            
-            echo "  -> Extracting module..."
+
+          if [ "$NOMOUNT_MODE" = "Canary" ]; then
+            echo ">>> Fetching Canary NoMount module from Run ID: ${NOMOUNT_CANARY_RUN_ID}..."
+            ARTIFACTS_JSON=$(curl -fsSL -H "Authorization: Bearer $GH_TOKEN" \
+              "https://api.github.com/repos/maxsteeel/nomount/actions/runs/${NOMOUNT_CANARY_RUN_ID}/artifacts")
+
+            ARTIFACT_NAME=$(echo "$ARTIFACTS_JSON" | jq -r '.artifacts[] | select(.expired == false and (.name | startswith("NoMount-"))) | .name' | head -n 1)
+            DOWNLOAD_URL=$(echo "$ARTIFACTS_JSON" | jq -r '.artifacts[] | select(.expired == false and (.name | startswith("NoMount-"))) | .archive_download_url' | head -n 1)
+
+            if [ -z "$DOWNLOAD_URL" ] || [ "$DOWNLOAD_URL" = "null" ]; then
+              echo "[-] Failed to find a non-expired NoMount-* artifact in Run ID ${NOMOUNT_CANARY_RUN_ID}."
+              exit 1
+            fi
+
+            echo "  -> Downloading artifact: $ARTIFACT_NAME"
+            curl -fsSL -H "Authorization: Bearer $GH_TOKEN" -o temp_artifact.zip "$DOWNLOAD_URL"
+            unzip -q temp_artifact.zip -d nomount_stage/
+            rm temp_artifact.zip
+
+            # GitHub Actions wraps zip files in an outer archive; unwrap if nested
+            INNER_ZIP=$(find nomount_stage -maxdepth 2 -name "*.zip" | head -n 1)
+            if [ -n "$INNER_ZIP" ]; then
+              echo "  -> Unpacking nested module archive: $(basename "$INNER_ZIP")"
+              unzip -q "$INNER_ZIP" -d nomount_extracted/
+            else
+              cp -r nomount_stage/* nomount_extracted/
+            fi
+            rm -rf nomount_stage
+          else
+            echo ">>> Fetching latest Stable NoMount release module..."
+            RELEASE_JSON=$(curl -fsSL -H "Authorization: Bearer $GH_TOKEN" \
+              "https://api.github.com/repos/maxsteeel/nomount/releases/latest")
+
+            DOWNLOAD_URL=$(echo "$RELEASE_JSON" | jq -r '.assets[] | select(.name | endswith(".zip")) | .browser_download_url' | head -n 1)
+
+            if [ -z "$DOWNLOAD_URL" ] || [ "$DOWNLOAD_URL" = "null" ]; then
+              echo "[-] Failed to find a valid zip artifact in the latest release."
+              exit 1
+            fi
+
+            echo "  -> Downloading release artifact: $DOWNLOAD_URL"
+            curl -fsSL -o temp_module.zip "$DOWNLOAD_URL"
             unzip -q temp_module.zip -d nomount_extracted/
             rm temp_module.zip
-            echo "  -> Success! Extracted contents:"
-            ls -la nomount_extracted/
-          else
-            echo "[-] Failed to find a valid zip artifact in the latest release."
-            exit 1
           fi
-        shell: bash
 
+          echo "  -> Success! Extracted contents:"
+          ls -la nomount_extracted/
+        shell: bash
+        
       - name: Upload NoMount Module
-        if: inputs.enable_nomount == true
-        uses: actions/upload-artifact@v4
+        if: inputs.enable_nomount != 'No'
+        uses: actions/upload-artifact@v7
         with:
-          name: NoMount-KSU-Module
+          name: NoMount-${{ inputs.enable_nomount }}-KSU-Module
           path: nomount_extracted/
-          if-no-files-found: warn
 
       - name: Upload Manager APK
         if: inputs.root_manager != 'Stock' && inputs.enable_ksu_susfs == true
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: ${{ inputs.root_manager }}-Manager
           path: manager_apk/*.apk
